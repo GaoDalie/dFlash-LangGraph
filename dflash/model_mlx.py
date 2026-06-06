@@ -1,10 +1,12 @@
+
+
 import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
-
+ 
 import mlx.core as mx
 import mlx.nn as nn
 from huggingface_hub import snapshot_download
@@ -15,17 +17,17 @@ from mlx_lm.models.qwen3 import MLP
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_lm.sample_utils import make_sampler
 from mlx_lm.tokenizer_utils import TokenizerWrapper
-
+ 
 try:
     import mlx_lm.models.gated_delta as _gd_mod
     _HAS_GDN = True
 except ImportError:
     _HAS_GDN = False
-
-
+ 
+ 
 _GDN_PATCH_LOCK = RLock()
-
-
+ 
+ 
 @dataclass
 class DFlashConfig:
     hidden_size: int
@@ -46,8 +48,8 @@ class DFlashConfig:
     layer_types: Tuple[str, ...] = field(default_factory=tuple)
     sliding_window: Optional[int] = None
     final_logit_softcapping: Optional[float] = None
-
-
+ 
+ 
 def _build_rope(
     head_dim: int,
     rope_theta: float,
@@ -61,8 +63,8 @@ def _build_rope(
         scaling_config=rope_scaling,
         max_position_embeddings=max_position_embeddings,
     )
-
-
+ 
+ 
 class DFlashAttention(nn.Module):
     def __init__(self, config: DFlashConfig, layer_idx: int):
         super().__init__()
@@ -78,7 +80,7 @@ class DFlashAttention(nn.Module):
         self.o_proj = nn.Linear(n_heads * config.head_dim, dim, bias=False)
         self.q_norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.k_norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
-
+ 
     def __call__(self, x, x_ctx, rope, cache):
         B, L, _ = x.shape
         S = x_ctx.shape[1]
@@ -114,8 +116,8 @@ class DFlashAttention(nn.Module):
             )
         output = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=mask)
         return self.o_proj(output.transpose(0, 2, 1, 3).reshape(B, L, -1))
-
-
+ 
+ 
 class DFlashDecoderLayer(nn.Module):
     def __init__(self, config: DFlashConfig, layer_idx: int):
         super().__init__()
@@ -123,12 +125,12 @@ class DFlashDecoderLayer(nn.Module):
         self.mlp = MLP(config.hidden_size, config.intermediate_size)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
+ 
     def __call__(self, x, x_ctx, rope, cache):
         h = x + self.self_attn(self.input_layernorm(x), x_ctx, rope, cache)
         return h + self.mlp(self.post_attention_layernorm(h))
-
-
+ 
+ 
 class DFlashDraftModel(nn.Module):
     def __init__(self, config: DFlashConfig):
         super().__init__()
@@ -149,7 +151,7 @@ class DFlashDraftModel(nn.Module):
         self.embed_tokens = None
         self.lm_head = None
         self.embed_scale = 1.0
-
+ 
     def bind(self, target_model):
         if hasattr(target_model, "embed_tokens"):
             inner = target_model
@@ -166,7 +168,7 @@ class DFlashDraftModel(nn.Module):
         lm = getattr(target_model, "language_model", target_model)
         self.lm_head = getattr(target_model, "lm_head", None) or getattr(lm, "lm_head", None) or self.embed_tokens.as_linear
         return self
-
+ 
     def make_cache(self):
         caches = []
         for layer_type in self.config.layer_types:
@@ -177,7 +179,7 @@ class DFlashDraftModel(nn.Module):
             else:
                 caches.append(KVCache())
         return caches
-
+ 
     def __call__(
         self,
         inputs,
@@ -196,13 +198,13 @@ class DFlashDraftModel(nn.Module):
             cap = self.config.final_logit_softcapping
             logits = mx.tanh(logits / cap) * cap
         return logits
-
-
+ 
+ 
 def load(model_id: str):
     from mlx_lm import load as mlx_lm_load
     return mlx_lm_load(model_id)
-
-
+ 
+ 
 def load_draft(draft_id: str) -> DFlashDraftModel:
     path = Path(snapshot_download(draft_id, allow_patterns=["*.safetensors", "*.json"]))
     cfg = json.loads((path / "config.json").read_text())
@@ -238,8 +240,8 @@ def load_draft(draft_id: str) -> DFlashDraftModel:
     model = DFlashDraftModel(config)
     model.load_weights(list(weights.items()))
     return model
-
-
+ 
+ 
 def _trim_recent_cache(cache: List[Any], num_tokens: int) -> None:
     if num_tokens <= 0:
         return
@@ -256,21 +258,21 @@ def _trim_recent_cache(cache: List[Any], num_tokens: int) -> None:
             c._idx = c.keys.shape[2]
         elif hasattr(c, "trim"):
             c.trim(n)
-
-
+ 
+ 
 class _LayerHook:
     def __init__(self, layer, idx, storage):
         self._layer, self._idx, self._storage = layer, idx, storage
-
+ 
     def __call__(self, *args, **kwargs):
         out = self._layer(*args, **kwargs)
         self._storage[self._idx] = out[0] if isinstance(out, tuple) else out
         return out
-
+ 
     def __getattr__(self, name):
         return getattr(self._layer, name)
-
-
+ 
+ 
 def _get_layers(model):
     if hasattr(model, "model") and hasattr(model.model, "layers"):
         return model.model.layers
@@ -279,8 +281,8 @@ def _get_layers(model):
     if hasattr(model, "layers"):
         return model.layers
     raise AttributeError(f"Cannot find layers in {type(model).__name__}")
-
-
+ 
+ 
 def _patch_model(model, layer_ids):
     if hasattr(model, "_hidden_states"):
         return
@@ -288,8 +290,8 @@ def _patch_model(model, layer_ids):
     layers = _get_layers(model)
     for i, lid in enumerate(layer_ids):
         layers[lid] = _LayerHook(layers[lid], i, model._hidden_states)
-
-
+ 
+ 
 class _GDNStateCapture:
     def __init__(self):
         self.conv_data = []
@@ -304,13 +306,13 @@ class _GDNStateCapture:
         except Exception:
             _GDN_PATCH_LOCK.release()
             raise
-
+ 
     def _patch(self):
         from mlx_lm.models.qwen3_5 import GatedDeltaNet
         self._gdn_cls = GatedDeltaNet
         self._orig_call = GatedDeltaNet.__call__
         capture = self
-
+ 
         def _capturing_gdn_call(self_layer, inputs, mask=None, cache=None):
             B, S, _ = inputs.shape
             if self_layer.sharding_group is not None:
@@ -350,14 +352,14 @@ class _GDNStateCapture:
             if self_layer.sharding_group is not None:
                 out = mx.distributed.all_sum(out, group=self_layer.sharding_group)
             return out
-
+ 
         self._patched_call = _capturing_gdn_call
         GatedDeltaNet.__call__ = _capturing_gdn_call
-
+ 
     def clear(self):
         self.conv_data.clear()
         self._gdn_inputs.clear()
-
+ 
     def close(self):
         if self._closed:
             return
@@ -370,7 +372,7 @@ class _GDNStateCapture:
             self._orig_call = None
             self._patched_call = None
             _GDN_PATCH_LOCK.release()
-
+ 
     def rollback(self, cache, accepted, trim):
         n_non_trimmable = sum(1 for c in cache if not c.is_trimmable())
         assert n_non_trimmable == len(self._gdn_inputs), (
@@ -395,8 +397,8 @@ class _GDNStateCapture:
                 conv_input, K = self.conv_data[j]
                 c.cache[0] = conv_input[:, accepted + 1 : accepted + K]
                 j += 1
-
-
+ 
+ 
 @dataclass
 class GenerationResponse:
     text: str
@@ -408,8 +410,8 @@ class GenerationResponse:
     generation_tps: float
     peak_memory: float
     finish_reason: Optional[str] = None
-
-
+ 
+ 
 def _make_response(
     text,
     tokens,
@@ -424,59 +426,77 @@ def _make_response(
         text, tokens, accepted, prompt_size, prompt_tps,
         n, n / (time.perf_counter() - tic), mx.get_peak_memory() / 1e9, finish_reason,
     )
-
-
+ 
+ 
 def stream_generate(
     model, draft, tokenizer, prompt,
     block_size=None, max_tokens=256, temperature=0.0, sampler=None,
 ):
-    _patch_model(model, draft.config.target_layer_ids)
-    block_size = block_size if block_size is not None else int(draft.config.block_size)
+    # ------------------------------------------------------------------
+    # Setup: DFlash mode if draft provided, plain AR otherwise
+    # ------------------------------------------------------------------
+    use_draft = draft is not None
+ 
+    if use_draft:
+        _patch_model(model, draft.config.target_layer_ids)
+        block_size = block_size if block_size is not None else int(draft.config.block_size)
+        mask_id = int(draft.config.mask_token_id)
+        draft_cache = make_prompt_cache(draft)
+        draft.bind(model)
+    else:
+        block_size = block_size if block_size is not None else 1
+        mask_id = 0
+        draft_cache = None
+ 
     sampler = sampler or make_sampler(temp=temperature)
-
+ 
     if not isinstance(tokenizer, TokenizerWrapper):
         tokenizer = TokenizerWrapper(tokenizer)
-
+ 
     if not isinstance(prompt, mx.array):
         if isinstance(prompt, str):
             add_special_tokens = tokenizer.bos_token is None or not prompt.startswith(tokenizer.bos_token)
             prompt = tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
         prompt = mx.array(prompt)
-
+ 
     detokenizer = tokenizer.detokenizer
-    mask_id = int(draft.config.mask_token_id)
     tokens = prompt.tolist()
-
+ 
     target_cache = make_prompt_cache(model)
-    draft_cache = make_prompt_cache(draft)
-    draft.bind(model)
+ 
     _target_can_trim = can_trim_prompt_cache(target_cache)
-    if not _target_can_trim and not _HAS_GDN:
+    if use_draft and not _target_can_trim and not _HAS_GDN:
         raise RuntimeError(
             "This MLX model requires gated-delta rollback support, but "
             "mlx_lm.models.gated_delta is unavailable."
         )
-    _capture = _GDNStateCapture() if not _target_can_trim else None
-
+    _capture = _GDNStateCapture() if (use_draft and not _target_can_trim) else None
+ 
     try:
         tic = time.perf_counter()
         with mx.stream(generation_stream):
             logits = model(prompt[None], target_cache)
-            hidden = mx.concatenate(model._hidden_states, axis=-1)
-        mx.eval(logits, hidden)
+            if use_draft:
+                hidden = mx.concatenate(model._hidden_states, axis=-1)
+            else:
+                hidden = None
+        if use_draft:
+            mx.eval(logits, hidden)
+        else:
+            mx.eval(logits)
         prompt_tps = prompt.size / (time.perf_counter() - tic)
-
+ 
         tic = time.perf_counter()
         token = sampler(logits[:, -1:])[0, 0].item()
         tokens.append(token)
         n = 1
-
+ 
         if token in tokenizer.eos_token_ids:
             detokenizer.add_token(token)
             detokenizer.finalize()
             yield _make_response(detokenizer.last_segment, [token], 1, prompt.size, prompt_tps, n, tic, "stop")
             return
-
+ 
         detokenizer.add_token(token)
         yield _make_response(
             detokenizer.last_segment,
@@ -487,39 +507,46 @@ def stream_generate(
             n,
             tic,
         )
-
+ 
         while n < max_tokens:
             bs = min(block_size, max_tokens - n + 1)
             if bs <= 1:
                 break
-
+ 
             with mx.stream(generation_stream):
                 block = mx.array([[tokens[-1]] + [mask_id] * (bs - 1)])
-                draft_logits = draft(
-                    block,
-                    hidden,
-                    draft_cache,
-                    logits_start=1,
-                )
-                if (trim_n := draft_cache[0].offset - (prompt.size + n - 1)) > 0:
-                    _trim_recent_cache(draft_cache, trim_n)
-                draft_tokens = sampler(draft_logits)
+                if use_draft:
+                    draft_logits = draft(
+                        block,
+                        hidden,
+                        draft_cache,
+                        logits_start=1,
+                    )
+                    if (trim_n := draft_cache[0].offset - (prompt.size + n - 1)) > 0:
+                        _trim_recent_cache(draft_cache, trim_n)
+                    draft_tokens = sampler(draft_logits)
+                else:
+                    draft_tokens = sampler(model(block, target_cache))
             mx.async_eval(draft_tokens)
-
+ 
             if _capture is not None:
                 _capture.clear()
             with mx.stream(generation_stream):
                 verify_input = mx.concatenate([mx.array([[tokens[-1]]]), draft_tokens], axis=1)
                 logits = model(verify_input, target_cache)
-                hidden = mx.concatenate(model._hidden_states, axis=-1)
+                if use_draft:
+                    hidden = mx.concatenate(model._hidden_states, axis=-1)
                 target_tokens = sampler(logits)
-            mx.async_eval(target_tokens, hidden)
-
+            if use_draft:
+                mx.async_eval(target_tokens, hidden)
+            else:
+                mx.async_eval(target_tokens)
+ 
             d_list, t_list = draft_tokens[0].tolist(), target_tokens[0].tolist()
             accepted = next((i for i in range(len(d_list)) if d_list[i] != t_list[i]), len(d_list))
             new_tokens = d_list[:accepted] + [t_list[accepted]]
             new_tokens = new_tokens[:max_tokens - n]
-
+ 
             eos_idx = next((i for i, t in enumerate(new_tokens) if t in tokenizer.eos_token_ids), None)
             if eos_idx is not None:
                 new_tokens = new_tokens[:eos_idx + 1]
@@ -539,15 +566,15 @@ def stream_generate(
                     "stop",
                 )
                 return
-
+ 
             for t in new_tokens:
                 detokenizer.add_token(t)
             tokens.extend(new_tokens)
             n += len(new_tokens)
-
+ 
             if n % 256 == 0:
                 mx.clear_cache()
-
+ 
             yield _make_response(
                 detokenizer.last_segment,
                 new_tokens,
@@ -557,15 +584,16 @@ def stream_generate(
                 n,
                 tic,
             )
-
+ 
             trim = bs - accepted - 1
             if trim > 0:
                 if _target_can_trim:
                     _trim_recent_cache(target_cache, trim)
                 elif _capture is not None:
                     _capture.rollback(target_cache, accepted, trim)
-            hidden = hidden[:, :accepted + 1, :]
-
+            if use_draft:
+                hidden = hidden[:, :accepted + 1, :]
+ 
         detokenizer.finalize()
         yield _make_response(
             detokenizer.last_segment,
@@ -580,3 +608,4 @@ def stream_generate(
     finally:
         if _capture is not None:
             _capture.close()
+ 
